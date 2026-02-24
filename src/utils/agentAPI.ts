@@ -5,11 +5,13 @@ import type { PlanResponse } from '@kyndryl-design/component-library';
  * 
  * @param userIntent - User's intent/request for UI composition
  * @param clientId - Optional client ID for theming
+ * @param allowedComponentIds - Optional list of component types to allow (e.g. ['BarChart', 'Button'])
  * @returns UIPlan, ValidationError, or Clarification
  */
 export async function requestUIPlan(
   userIntent: string,
-  clientId?: string
+  clientId?: string,
+  allowedComponentIds?: string[]
 ): Promise<PlanResponse> {
   try {
     const response = await fetch('/api/agent', {
@@ -17,7 +19,7 @@ export async function requestUIPlan(
       headers: {
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ userIntent, clientId }),
+      body: JSON.stringify({ userIntent, clientId, allowedComponentIds }),
     });
 
     if (!response.ok) {

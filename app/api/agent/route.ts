@@ -4,7 +4,7 @@ import { requestUIPlanFromLLM } from '../../../src/utils/agentBackend';
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const { userIntent, clientId } = body;
+    const { userIntent, clientId, allowedComponentIds } = body;
 
     if (!userIntent) {
       return NextResponse.json(
@@ -31,7 +31,7 @@ export async function POST(req: NextRequest) {
       console.log('LLM_PROVIDER:', process.env.LLM_PROVIDER || 'openai');
     }
 
-    const uiPlan = await requestUIPlanFromLLM(userIntent, clientId);
+    const uiPlan = await requestUIPlanFromLLM(userIntent, clientId, allowedComponentIds);
     return NextResponse.json(uiPlan);
   } catch (err) {
     console.error('Agent API error:', err);
