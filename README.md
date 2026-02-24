@@ -13,6 +13,8 @@ This project showcases the integration of:
 ## Features
 
 - 🤖 **AI-Powered UI Generation** - Describe what you want in natural language, and the agent generates a complete UI plan
+- 📊 **Full Dashboard Building** - Add multiple generated sections to a single dashboard; each section is a card in a responsive grid
+- 🧩 **Scoped Components** - Optionally restrict the agent to specific components you pass in (e.g. only `BarChart`, `Button`)
 - 🎨 **Component Library Integration** - Uses the full Kyndryl Design System component library
 - 🎯 **Client-Specific Theming** - Apply different themes for different clients (e.g., Amex, Default)
 - ✅ **Automatic Validation** - Validates generated UI plans against component registry rules
@@ -54,15 +56,19 @@ This project showcases the integration of:
 ### Using the Agent UI
 
 1. Navigate to `/agent` in your browser
-2. Enter your UI request in natural language (e.g., "Create a dashboard section showing monthly revenue by category for client amex")
+2. Enter your UI request in natural language (e.g. "Create a dashboard section showing monthly revenue by category for client amex")
 3. Optionally specify a client ID for theming
-4. Click "Generate UI Plan"
-5. The agent will generate a UI plan and render it automatically
+4. Click **Generate UI Plan** – the agent generates a UI plan and renders it
+5. Click **Add to dashboard** to add the current plan as a section in the dashboard
+6. Repeat to build a full dashboard with multiple sections (charts, KPIs, etc.). Use **Clear dashboard** to start over.
+
+You can restrict which components the agent uses by configuring `allowedComponentIds` on the agent page (e.g. only `BarChart`, `Button`).
 
 ### Example Prompts
 
 - "Create a dashboard section showing monthly revenue by category for client amex"
-- "Show a bar chart with subscription, transaction, and fee data"
+- "Add a bar chart with subscription, transaction, and fee data"
+- "Create a full dashboard with revenue by category and a summary KPI section"
 - "Create a form with a text field and submit button"
 
 ## Project Structure
@@ -110,10 +116,26 @@ kyndryl-dashboard-builder/
 - Complete UI for interacting with the agent
 - Input form, loading states, error handling
 - Renders generated UI plans
+- **Dashboard mode**: "Add to dashboard" adds the current plan as a section; dashboard is a responsive grid of sections
+- **Scoped components**: Pass `allowedComponentIds` to restrict the agent to specific component types (e.g. `['BarChart', 'Button']`)
+- Optional `onDashboardChange(sections)` callback when sections are added or removed
 
 ## Integration with Component Library
 
-This project demonstrates how to:
+**All UI components come from `@kyndryl-design/component-library`.** The dashboard builder does not implement its own components; it only:
+
+- Uses the library’s **registry** (`get_components`, `search_components`, etc.) so the LLM discovers and chooses components.
+- Renders plans with the library’s **`UIPlanRenderer`**, which maps plan component types to the library’s React components (BarChart, Button, TextField, etc.).
+- Uses the library’s **styles**, **theming**, and **validation**.
+
+So any component that exists in the library and is registered for the agent will be used here. When you **add new components** to the library, they are taken into account automatically **after** you:
+
+1. **Register** them (metadata in `.storybook/metadata.ts` and/or `exportedComponents` in `componentRegistry.ts`) so the agent can see them.
+2. **Add them to `UIPlanRenderer`** in the library (`COMPONENT_MAP` in `src/utils/UIPlanRenderer.tsx`, plus any prop handling if needed).
+
+No changes are required in the dashboard-builder repo; just update the library and bump the dashboard builder’s dependency if needed.
+
+This project also demonstrates how to:
 - Install and use `@kyndryl-design/component-library`
 - Set up the LLM agent backend
 - Create API routes for agent communication
@@ -121,8 +143,9 @@ This project demonstrates how to:
 - Apply client-specific themes
 
 For detailed setup instructions, see:
-- [SETUP_LLM_AGENT.md](../component-library/SETUP_LLM_AGENT.md) - Complete setup guide
-- [ADDING_NEW_COMPONENT.md](../component-library/ADDING_NEW_COMPONENT.md) - How to add new components
+- [Setting Up LLM Agent](../component-library/docs/SETUP_LLM_AGENT.md) - Complete setup guide
+- [Adding New Components](../component-library/docs/ADDING_NEW_COMPONENT.md) - How to add new components
+- [Documentation Index](../component-library/docs/README.md) - All component library documentation
 
 ## Environment Variables
 

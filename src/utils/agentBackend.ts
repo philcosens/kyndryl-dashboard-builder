@@ -21,6 +21,37 @@ import {
 } from '@kyndryl-design/component-library';
 // Removed fs imports - not needed in Next.js API routes
 
+/** Client palette shape expected by component-library (subset) */
+interface ClientPaletteInfo {
+  clientId: string;
+  clientName?: string;
+  chartTokens?: Record<string, string>;
+  [key: string]: unknown;
+}
+
+/**
+ * Load palettes from this app's public folder.
+ * In the Next.js API route, the component-library resolves palettes from its own package path,
+ * which does not contain the app's public/palettes.json. This causes "Available Clients" to be
+ * empty and the LLM to ask for clarification. Loading from process.cwd()/public fixes that.
+ */
+async function loadAppPalettes(): Promise<ClientPaletteInfo[]> {
+  if (typeof window !== 'undefined') return [];
+  try {
+    const fs = await import('fs/promises');
+    const path = await import('path');
+    const palettesPath = path.join(process.cwd(), 'public', 'palettes.json');
+    const fileContent = await fs.readFile(palettesPath, 'utf-8');
+    const palettes: Record<string, ClientPaletteInfo> = JSON.parse(fileContent);
+    return Object.values(palettes);
+  } catch (err) {
+    if (process.env.NODE_ENV === 'development') {
+      console.warn('Could not load app palettes from public/palettes.json:', err);
+    }
+    return [];
+  }
+}
+
 // System and compose-ui prompts from component-library
 const SYSTEM_PROMPT = `You are a UI Composition Agent for the Kyndryl Design System.
 
@@ -33,6 +64,8 @@ You MUST:
 - Use semantic design tokens only
 - Apply client themes via client palette tools
 - Output structured UI plans, not raw JSX
+
+When the user mentions a client by name (e.g. "for client amex") and that client is listed in Available Clients, use it: set "client" in the UIPlan and call get_client_palette(clientId) if you need theme data. Do NOT return a Clarification asking for a client palette when the client is already in Available Clients.
 
 You MUST NOT:
 - Create components that do not exist in the registry
@@ -81,6 +114,10 @@ CRITICAL:
 - Each component MUST have "type" field with the component name (e.g., "BarChart"), NOT "componentId"
 - Component type must match a registered component name exactly
 
+## Full dashboards
+
+For dashboard-style requests (e.g. "create a dashboard", "add a section"), you MAY output multiple components in a single UIPlan (e.g. several charts, a chart and a summary, or multiple sections). Prefer one UIPlan with multiple components when the user asks for a full dashboard or multiple widgets. When the user message includes "Only use these component types: ...", you MUST use exclusively those component types.
+
 ## BarChart Component Requirements:
 
 For BarChart components, the "data" prop MUST be an array of objects with "label" and "value" properties:
@@ -119,18 +156,25 @@ CRITICAL: Your response must be ONLY valid JSON. No explanations, no markdown fo
 
 /**
  * Get component registry data for LLM context
+ * @param allowedComponentIds - When provided, only these component IDs are exposed (for scoped dashboards)
  */
-async function getComponentRegistryContext() {
+async function getComponentRegistryContext(allowedComponentIds?: string[]) {
   try {
-    const components = get_components();
+    let components = get_components();
+    if (allowedComponentIds?.length) {
+      const allowedSet = new Set(allowedComponentIds.map((id) => id.trim()));
+      components = components.filter((c) => allowedSet.has(c.id) || allowedSet.has(c.name));
+    }
     const tokens = get_design_tokens();
     let clientIds: string[] = [];
-    
+    // Prefer app's public/palettes.json so "Available Clients" is correct in API route
     try {
-      clientIds = await get_available_client_ids();
+      const appPalettes = await loadAppPalettes();
+      clientIds = appPalettes.length > 0
+        ? appPalettes.map((p) => p.clientId)
+        : await get_available_client_ids();
     } catch (error) {
       console.warn('Failed to get available client IDs:', error);
-      // Fallback to empty array if this fails
       clientIds = [];
     }
 
@@ -429,23 +473,52 @@ function extractJSONFromText(text: string): any {
   }
 }
 
+/** Options passed through to tool execution (e.g. to scope components) */
+export interface AgentRequestOptions {
+  allowedComponentIds?: string[];
+}
+
 /**
  * Execute tool calls from LLM
  */
-async function executeToolCall(toolName: string, args: any): Promise<any> {
+async function executeToolCall(toolName: string, args: any, options?: AgentRequestOptions): Promise<any> {
+  const filterComponents = (list: ReturnType<typeof get_components>) => {
+    if (!options?.allowedComponentIds?.length) return list;
+    const allowedSet = new Set(options.allowedComponentIds.map((id) => id.trim()));
+    return list.filter((c) => allowedSet.has(c.id) || allowedSet.has(c.name));
+  };
   switch (toolName) {
     case 'get_components':
-      return get_components();
-    case 'get_component':
-      return get_component(args.componentId);
-    case 'search_components':
-      return search_components(args.query);
+      return filterComponents(get_components());
+    case 'get_component': {
+      const comp = get_component(args.componentId);
+      if (comp && options?.allowedComponentIds?.length) {
+        const allowedSet = new Set(options.allowedComponentIds.map((id) => id.trim()));
+        if (!allowedSet.has(comp.id) && !allowedSet.has(comp.name)) return null;
+      }
+      return comp;
+    }
+    case 'search_components': {
+      const results = search_components(args.query);
+      return options?.allowedComponentIds?.length ? filterComponents(results) : results;
+    }
     case 'get_design_tokens':
       return get_design_tokens();
-    case 'get_client_palette':
+    case 'get_client_palette': {
+      const appPalettes = await loadAppPalettes();
+      if (appPalettes.length > 0) {
+        const found = appPalettes.find((p) => p.clientId === args.clientId) || null;
+        return found;
+      }
       return await get_client_palette(args.clientId);
-    case 'get_available_client_ids':
+    }
+    case 'get_available_client_ids': {
+      const appPalettes = await loadAppPalettes();
+      if (appPalettes.length > 0) {
+        return appPalettes.map((p) => p.clientId);
+      }
       return await get_available_client_ids();
+    }
     case 'validate_composition':
       return validate_composition(args.tree);
     case 'enforce_accessibility':
@@ -463,11 +536,13 @@ async function executeToolCall(toolName: string, args: any): Promise<any> {
  * 
  * @param userIntent - User's intent/request for UI composition
  * @param clientId - Optional client ID for theming
+ * @param allowedComponentIds - Optional list of component types the agent may use (e.g. BarChart, Button)
  * @returns UIPlan, ValidationError, or Clarification
  */
 export async function requestUIPlanFromLLM(
   userIntent: string,
-  clientId?: string
+  clientId?: string,
+  allowedComponentIds?: string[]
 ): Promise<PlanResponse> {
   // Get LLM provider from environment (default to OpenAI)
   const provider = process.env.LLM_PROVIDER || 'openai';
@@ -485,18 +560,36 @@ export async function requestUIPlanFromLLM(
     console.log('API Key prefix:', apiKey?.substring(0, 7) || 'N/A');
   }
 
-  // Prepare context
-  const registryContext = await getComponentRegistryContext();
+  const agentOptions: AgentRequestOptions | undefined = allowedComponentIds?.length
+    ? { allowedComponentIds }
+    : undefined;
+
+  // Prepare context (filter components when allowedComponentIds is provided)
+  const registryContext = await getComponentRegistryContext(allowedComponentIds);
   const tools = getToolDefinitions();
+
+  // If no clientId was provided, try to infer from user intent (e.g. "for client amex" -> amex)
+  let resolvedClientId = clientId;
+  if (!resolvedClientId && registryContext.availableClients.length > 0) {
+    const match = userIntent.match(/(?:for\s+client\s+|client\s+)(\w+)/i);
+    const mentionedId = match ? match[1].toLowerCase() : null;
+    if (mentionedId && registryContext.availableClients.map((c) => c.toLowerCase()).includes(mentionedId)) {
+      resolvedClientId = registryContext.availableClients.find((c) => c.toLowerCase() === mentionedId) ?? mentionedId;
+    }
+  }
 
   // Build messages
   const systemPrompt = provider === 'anthropic' 
     ? SYSTEM_PROMPT + '\n\n' + COMPOSE_UI_PROMPT + '\n\nCRITICAL: Your response MUST be ONLY valid JSON. No explanations, no markdown, no code blocks, no text before or after. Start your response with { and end with }. Return ONLY the JSON object matching the UIPlan, ValidationError, or Clarification schema.'
     : SYSTEM_PROMPT + '\n\n' + COMPOSE_UI_PROMPT;
     
+  const onlyTheseTypes =
+    allowedComponentIds?.length
+      ? `\nOnly use these component types: ${allowedComponentIds.join(', ')}.`
+      : '';
   const userMessage = provider === 'anthropic'
-    ? `User Intent: ${userIntent}${clientId ? `\nClient: ${clientId}` : ''}\n\nAvailable Components: ${registryContext.components.length}\nAvailable Tokens: ${registryContext.tokens.length}\nAvailable Clients: ${registryContext.availableClients.join(', ')}\n\nRespond with ONLY valid JSON. No explanations or text. Start with { and end with }.`
-    : `User Intent: ${userIntent}${clientId ? `\nClient: ${clientId}` : ''}\n\nAvailable Components: ${registryContext.components.length}\nAvailable Tokens: ${registryContext.tokens.length}\nAvailable Clients: ${registryContext.availableClients.join(', ')}`;
+    ? `User Intent: ${userIntent}${resolvedClientId ? `\nClient: ${resolvedClientId}` : ''}${onlyTheseTypes}\n\nAvailable Components: ${registryContext.components.length}\nAvailable Tokens: ${registryContext.tokens.length}\nAvailable Clients: ${registryContext.availableClients.join(', ')}\n\nRespond with ONLY valid JSON. No explanations or text. Start with { and end with }.`
+    : `User Intent: ${userIntent}${resolvedClientId ? `\nClient: ${resolvedClientId}` : ''}${onlyTheseTypes}\n\nAvailable Components: ${registryContext.components.length}\nAvailable Tokens: ${registryContext.tokens.length}\nAvailable Clients: ${registryContext.availableClients.join(', ')}`;
     
   const messages = [
     {
@@ -511,7 +604,7 @@ export async function requestUIPlanFromLLM(
 
   // Call LLM with function calling
   if (provider === 'openai') {
-    return await callOpenAI(messages, tools, apiKey);
+    return await callOpenAI(messages, tools, apiKey, agentOptions);
   } else if (provider === 'anthropic') {
     // Convert OpenAI-style tools to Anthropic format
     const anthropicTools = tools.map(tool => ({
@@ -519,7 +612,7 @@ export async function requestUIPlanFromLLM(
       description: tool.function.description,
       input_schema: tool.function.parameters,
     }));
-    return await callAnthropic(messages, anthropicTools, apiKey);
+    return await callAnthropic(messages, anthropicTools, apiKey, agentOptions);
   } else {
     throw new Error(`Unsupported LLM provider: ${provider}`);
   }
@@ -531,7 +624,8 @@ export async function requestUIPlanFromLLM(
 async function callOpenAI(
   messages: any[],
   tools: any[],
-  apiKey: string
+  apiKey: string,
+  agentOptions?: AgentRequestOptions
 ): Promise<PlanResponse> {
   const apiUrl = 'https://api.openai.com/v1/chat/completions';
   
@@ -590,7 +684,8 @@ async function callOpenAI(
       message.tool_calls.map(async (toolCall: any) => {
         const result = await executeToolCall(
           toolCall.function.name,
-          JSON.parse(toolCall.function.arguments)
+          JSON.parse(toolCall.function.arguments),
+          agentOptions
         );
         return {
           role: 'tool' as const,
@@ -672,8 +767,27 @@ async function callOpenAI(
       if (error.response) {
         // Server responded with error status
         const errorData = error.response.data?.error || error.response.data;
+        const status = error.response.status;
+        
+        // Handle rate limiting and quota errors
+        if (status === 429) {
+          const retryAfter = error.response.headers['retry-after'] || 
+                           errorData?.retry_after || 
+                           (errorData?.details?.[0]?.['@type'] === 'type.googleapis.com/google.rpc.RetryInfo' 
+                             ? errorData.details[0].retryDelay 
+                             : null);
+          
+          const retryMessage = retryAfter 
+            ? ` Rate limit exceeded. Please retry after ${retryAfter}.`
+            : ' Rate limit exceeded. Please wait before retrying.';
+          
+          throw new Error(
+            `OpenAI API rate limit exceeded (429).${retryMessage} If this persists, check your billing at https://platform.openai.com/account/billing or switch to Anthropic by setting LLM_PROVIDER=anthropic. Original error: ${errorData?.message || errorData || error.message}`
+          );
+        }
+        
         throw new Error(
-          `OpenAI API error (${error.response.status}): ${errorData?.message || errorData || error.message}`
+          `OpenAI API error (${status}): ${errorData?.message || errorData || error.message}`
         );
       }
       if (error.request) {
@@ -715,7 +829,8 @@ async function callOpenAI(
 async function callAnthropic(
   messages: any[],
   tools: any[],
-  apiKey: string
+  apiKey: string,
+  agentOptions?: AgentRequestOptions
 ): Promise<PlanResponse> {
   try {
     const response = await axios.post(
@@ -773,7 +888,7 @@ async function callAnthropic(
 
   // Handle tool use
   if (message.type === 'tool_use') {
-    const result = await executeToolCall(message.name, message.input);
+    const result = await executeToolCall(message.name, message.input, agentOptions);
     
     // Continue with tool result
     const followUpResponse = await axios.post(
@@ -855,11 +970,27 @@ async function callAnthropic(
       }
       if (error.response) {
         const errorData = error.response.data?.error || error.response.data;
+        const status = error.response.status;
+        
+        // Handle rate limiting and quota errors
+        if (status === 429) {
+          const retryAfter = error.response.headers['retry-after'] || 
+                           errorData?.retry_after;
+          
+          const retryMessage = retryAfter 
+            ? ` Rate limit exceeded. Please retry after ${retryAfter}.`
+            : ' Rate limit exceeded. Please wait before retrying.';
+          
+          throw new Error(
+            `Anthropic API rate limit exceeded (429).${retryMessage} Check your usage at https://console.anthropic.com/ or wait before retrying. Original error: ${typeof errorData === 'string' ? errorData : errorData?.message || JSON.stringify(errorData)}`
+          );
+        }
+        
         const errorMessage = typeof errorData === 'string' 
           ? errorData 
           : errorData?.message || JSON.stringify(errorData) || error.message;
         throw new Error(
-          `Anthropic API error (${error.response.status}): ${errorMessage}`
+          `Anthropic API error (${status}): ${errorMessage}`
         );
       }
       if (error.request) {

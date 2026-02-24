@@ -17,7 +17,7 @@ interface UseAgentOptions {
 }
 
 interface UseAgentReturn {
-  requestPlan: (userIntent: string, clientId?: string) => Promise<PlanResponse | null>;
+  requestPlan: (userIntent: string, clientId?: string, allowedComponentIds?: string[]) => Promise<PlanResponse | null>;
   loading: boolean;
   error: Error | null;
   lastPlan: PlanResponse | null;
@@ -49,7 +49,7 @@ export function useAgent(options: UseAgentOptions = {}): UseAgentReturn {
   const [lastPlan, setLastPlan] = useState<PlanResponse | null>(null);
 
   const requestPlan = useCallback(
-    async (userIntent: string, clientId?: string): Promise<PlanResponse | null> => {
+    async (userIntent: string, clientId?: string, allowedComponentIds?: string[]): Promise<PlanResponse | null> => {
       if (!userIntent.trim()) {
         const err = new Error('userIntent is required');
         setError(err);
@@ -61,7 +61,7 @@ export function useAgent(options: UseAgentOptions = {}): UseAgentReturn {
       setError(null);
 
       try {
-        const plan = await requestUIPlan(userIntent, clientId);
+        const plan = await requestUIPlan(userIntent, clientId, allowedComponentIds);
 
         // Auto-validate if enabled and plan is a UIPlan
         if (autoValidate && plan.type === 'UIPlan') {
